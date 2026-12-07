@@ -19,6 +19,7 @@ $compilerArgs = @(
     ('/out:' + $exe), '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll',
     (Join-Path $source 'NativeBattery.cs'),
     (Join-Path $source 'RazerBattery.cs'),
+    (Join-Path $source 'BatteryMiniWindow.cs'),
     (Join-Path $source 'BatteryHistory.cs'),
     (Join-Path $source 'WindowsAudioMute.cs')
 )
