@@ -2,17 +2,21 @@
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.IO.Pipes;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using System.Runtime.InteropServices;
 using System.Reflection;
+using System.ServiceProcess;
+using System.Text;
+using System.Threading;
 
 [assembly: AssemblyTitle("Razer Battery")]
 [assembly: AssemblyDescription("Tray battery monitor for Razer Barracuda X")]
 [assembly: AssemblyCompany("Razer Battery independent utility")]
 [assembly: AssemblyProduct("Razer Battery")]
-[assembly: AssemblyVersion("1.4.0.0")]
-[assembly: AssemblyFileVersion("1.4.0.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyFileVersion("1.5.0.0")]
 
 namespace RazerBatteryApp
 {
@@ -21,6 +25,11 @@ namespace RazerBatteryApp
         [STAThread]
         private static void Main(string[] args)
         {
+            if (args.Length > 0 && String.Equals(args[0], "--service", StringComparison.OrdinalIgnoreCase))
+            {
+                ServiceBase.Run(new BatteryPublisherService());
+                return;
+            }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new TrayContext(args));
@@ -41,12 +50,10 @@ namespace RazerBatteryApp
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         readonly NotifyIcon tray;
         readonly BatteryWindow window;
-        readonly BatteryMiniWindow miniWindow;
         readonly System.Windows.Forms.Timer resultTimer;
         readonly System.Windows.Forms.Timer refreshTimer;
         readonly ToolStripMenuItem startupItem;
         readonly ToolStripMenuItem alertItem;
-        ToolStripMenuItem miniWindowItem;
         readonly ToolStripMenuItem microphoneMuteItem;
         readonly ToolStripMenuItem[] thresholdItems;
         readonly ToolStripMenuItem[] intervalItems;
@@ -75,24 +82,9 @@ namespace RazerBatteryApp
 
             window = new BatteryWindow(StartReading, ShowHistory, intervalSeconds);
             window.FormClosing += HandleWindowClosing;
-            miniWindow = new BatteryMiniWindow(StartReading, ShowWindow);
-            miniWindow.Location = ReadMiniWindowLocation();
-            miniWindow.LocationSaved += delegate(Point location)
-            {
-                WriteSetting("MiniWindowX", location.X);
-                WriteSetting("MiniWindowY", location.Y);
-            };
-            miniWindow.FormClosing += HandleMiniWindowClosing;
 
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add("Открыть индикатор", null, delegate { ShowWindow(); });
-            miniWindowItem = new ToolStripMenuItem("Плавающая панель поверх окон")
-            {
-                CheckOnClick = true,
-                Checked = ReadSettingBool("MiniWindowEnabled", false)
-            };
-            miniWindowItem.CheckedChanged += delegate { SetMiniWindowVisible(miniWindowItem.Checked); };
-            menu.Items.Add(miniWindowItem);
             menu.Items.Add("Обновить заряд сейчас", null, delegate { StartReading(); });
             microphoneMuteItem = new ToolStripMenuItem("Заглушить микрофон Windows");
             microphoneMuteItem.Click += delegate
@@ -148,7 +140,6 @@ namespace RazerBatteryApp
             refreshTimer.Start();
 
             window.SetRefreshInterval(intervalSeconds);
-            if (miniWindowItem.Checked) SetMiniWindowVisible(true);
             if (Array.IndexOf(args, "--background") < 0) ShowWindow();
             StartReading();
             SelectRadioItems();
@@ -192,65 +183,6 @@ namespace RazerBatteryApp
             window.Activate();
         }
 
-        void SetMiniWindowVisible(bool visible)
-        {
-            WriteSetting("MiniWindowEnabled", visible ? 1 : 0);
-            if (visible)
-            {
-                if (!miniWindow.Visible) miniWindow.Show();
-                miniWindow.BringToFront();
-            }
-            else
-            {
-                SaveMiniWindowLocation();
-                miniWindow.Hide();
-            }
-        }
-
-        void HandleMiniWindowClosing(object sender, FormClosingEventArgs e)
-        {
-            if (!allowClose && e.CloseReason == CloseReason.UserClosing)
-            {
-                e.Cancel = true;
-                miniWindow.Hide();
-                if (miniWindowItem != null) miniWindowItem.Checked = false;
-            }
-        }
-
-        void SaveMiniWindowLocation()
-        {
-            if (miniWindow == null || miniWindow.IsDisposed) return;
-            WriteSetting("MiniWindowX", miniWindow.Left);
-            WriteSetting("MiniWindowY", miniWindow.Top);
-        }
-
-        static Point ReadMiniWindowLocation()
-        {
-            try
-            {
-                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(SettingsKey, false))
-                {
-                    if (key != null && key.GetValue("MiniWindowX") != null && key.GetValue("MiniWindowY") != null)
-                    {
-                        int x = Convert.ToInt32(key.GetValue("MiniWindowX"));
-                        int y = Convert.ToInt32(key.GetValue("MiniWindowY"));
-                        Point saved = new Point(x, y);
-                        foreach (Screen screen in Screen.AllScreens)
-                        {
-                            Rectangle screenArea = screen.WorkingArea;
-                            if (!screenArea.Contains(saved)) continue;
-                            int maxX = Math.Max(screenArea.Left, screenArea.Right - 312);
-                            int maxY = Math.Max(screenArea.Top, screenArea.Bottom - 140);
-                            return new Point(Math.Max(screenArea.Left, Math.Min(saved.X, maxX)), Math.Max(screenArea.Top, Math.Min(saved.Y, maxY)));
-                        }
-                    }
-                }
-            }
-            catch { }
-            Rectangle area = Screen.PrimaryScreen.WorkingArea;
-            return new Point(Math.Max(area.Left + 8, area.Right - 326), area.Top + 48);
-        }
-
         void ShowHistory()
         {
             if (historyWindow == null || historyWindow.IsDisposed)
@@ -284,7 +216,6 @@ namespace RazerBatteryApp
             if (RazerBarracudaBattery.Monitor.IsBusy) return;
             busyShown = true;
             window.SetReadingInProgress(true);
-            miniWindow.SetBusy(true);
             RazerBarracudaBattery.Monitor.BeginQuery();
         }
 
@@ -301,6 +232,7 @@ namespace RazerBatteryApp
         void ApplyReading(RazerBarracudaBattery.BatteryResult reading)
         {
             if (reading == null) return;
+            PublishToWindowsSettings(reading);
             bool fresh = reading.Percent >= 0 && (reading.State == "online" || reading.State == "bluetooth" || reading.State == "charging");
             bool charging = reading.Charging || reading.State == "charging";
             string source = reading.State == "bluetooth" ? "Bluetooth" : "USB-донгл";
@@ -339,7 +271,46 @@ namespace RazerBatteryApp
             SetTrayIcon(displayed, charging, !connected);
             UpdateTooltip(reading, displayed, stale, exact);
             window.SetReading(reading, cached, intervalSeconds, busyShown, estimate);
-            miniWindow.SetReading(reading, cached, estimate);
+        }
+
+        void PublishToWindowsSettings(RazerBarracudaBattery.BatteryResult reading)
+        {
+            string action;
+            int percent = 0;
+            if (reading.ProductId != 0 && reading.Percent >= 0 && reading.Percent <= 100)
+            {
+                action = "SET";
+                percent = reading.Percent;
+            }
+            else if (reading.State == "charging")
+            {
+                // Charging voltage can distort the estimate; keep the last battery level.
+                return;
+            }
+            else if (reading.State == "headset-off" || reading.State == "offline" ||
+                reading.State == "unsupported" || reading.State == "bluetooth")
+            {
+                action = "CLEAR";
+            }
+            else return;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", BatteryPublisherService.PipeName, PipeDirection.Out))
+                    {
+                        pipe.Connect(300);
+                        string instanceId = RazerBarracudaBattery.Monitor.GetBatteryPropertyInstanceId();
+                        if (String.IsNullOrEmpty(instanceId)) return;
+                        string encodedId = Convert.ToBase64String(Encoding.UTF8.GetBytes(instanceId));
+                        byte[] message = new UTF8Encoding(false).GetBytes(action + "|" + percent + "|" + encodedId + "\n");
+                        pipe.Write(message, 0, message.Length);
+                        pipe.Flush();
+                    }
+                }
+                catch { }
+            });
         }
 
         void SetTrayIcon(int percent, bool charging, bool stale)
@@ -472,8 +443,6 @@ namespace RazerBatteryApp
             tray.Dispose();
             if (currentIcon != null) currentIcon.Dispose();
             if (historyWindow != null && !historyWindow.IsDisposed) historyWindow.Close();
-            SaveMiniWindowLocation();
-            if (miniWindow != null && !miniWindow.IsDisposed) miniWindow.Close();
             window.Close();
             ExitThread();
         }

@@ -48,6 +48,16 @@ namespace RazerBarracudaBattery
         public static int Version { get { lock (Gate) return version; } }
         public static BatteryResult LastResult { get { lock (Gate) return lastResult; } }
 
+        public static string GetBatteryPropertyInstanceId()
+        {
+            bool foundAny;
+            bool accessDenied;
+            List<HidInfo> candidates = Enumerate(out foundAny, out accessDenied);
+            foreach (HidInfo info in candidates)
+                if (!String.IsNullOrEmpty(info.DeviceInstanceId)) return info.DeviceInstanceId;
+            return null;
+        }
+
         public static void BeginQuery()
         {
             lock (Gate)
@@ -631,6 +641,7 @@ namespace RazerBarracudaBattery
         sealed class HidInfo
         {
             public string Path;
+            public string DeviceInstanceId;
             public ushort ProductId;
             public ushort InputLength;
             public ushort OutputLength;
@@ -655,10 +666,15 @@ namespace RazerBarracudaBattery
                     SetupDiGetDeviceInterfaceDetail(set, ref data, IntPtr.Zero, 0, out required, IntPtr.Zero);
                     if (required <= 0) continue;
                     IntPtr detail = Marshal.AllocHGlobal(required);
+                    IntPtr deviceInfoPtr = IntPtr.Zero;
                     try
                     {
                         Marshal.WriteInt32(detail, IntPtr.Size == 8 ? 8 : 6);
-                        if (!SetupDiGetDeviceInterfaceDetail(set, ref data, detail, required, out required, IntPtr.Zero)) continue;
+                        SP_DEVINFO_DATA deviceInfo = new SP_DEVINFO_DATA();
+                        deviceInfo.cbSize = Marshal.SizeOf(typeof(SP_DEVINFO_DATA));
+                        deviceInfoPtr = Marshal.AllocHGlobal(deviceInfo.cbSize);
+                        Marshal.StructureToPtr(deviceInfo, deviceInfoPtr, false);
+                        if (!SetupDiGetDeviceInterfaceDetail(set, ref data, detail, required, out required, deviceInfoPtr)) continue;
                         string path = Marshal.PtrToStringUni(IntPtr.Add(detail, 4));
                         if (String.IsNullOrEmpty(path)) continue;
                         string upper = path.ToUpperInvariant();
@@ -680,12 +696,20 @@ namespace RazerBarracudaBattery
                                 caps.Reserved = new ushort[17];
                                 int status = HidP_GetCaps(ppd, ref caps);
                                 if (status != 0x00110000 || caps.UsagePage != VendorUsagePage || caps.InputReportByteLength != InputLength || caps.OutputReportByteLength != OutputLength) continue;
-                                result.Add(new HidInfo { Path = path, ProductId = pid, InputLength = caps.InputReportByteLength, OutputLength = caps.OutputReportByteLength });
+                                deviceInfo = (SP_DEVINFO_DATA)Marshal.PtrToStructure(deviceInfoPtr, typeof(SP_DEVINFO_DATA));
+                                StringBuilder instanceId = new StringBuilder(512);
+                                int instanceIdRequired;
+                                string deviceInstanceId = SetupDiGetDeviceInstanceId(set, ref deviceInfo, instanceId, instanceId.Capacity, out instanceIdRequired) ? instanceId.ToString() : null;
+                                result.Add(new HidInfo { Path = path, DeviceInstanceId = deviceInstanceId, ProductId = pid, InputLength = caps.InputReportByteLength, OutputLength = caps.OutputReportByteLength });
                             }
                             finally { HidD_FreePreparsedData(ppd); }
                         }
                     }
-                    finally { Marshal.FreeHGlobal(detail); }
+                    finally
+                    {
+                        if (deviceInfoPtr != IntPtr.Zero) Marshal.FreeHGlobal(deviceInfoPtr);
+                        Marshal.FreeHGlobal(detail);
+                    }
                 }
             }
             finally { SetupDiDestroyDeviceInfoList(set); }
